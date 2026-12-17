@@ -21,6 +21,12 @@ pub async fn switch_proxy_node(group_name: String, proxy_name: String, unfix: bo
 
 #[tauri::command]
 #[specta::specta]
+pub fn refresh_tray_menu() {
+    crate::core::tray::Tray::request_menu_refresh();
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn get_proxy_view() -> CmdResult<ProxyViewV1> {
     let runtime = Config::runtime().await.latest_arc();
     let mihomo = Handle::mihomo();

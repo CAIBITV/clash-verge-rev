@@ -155,6 +155,14 @@ pub enum ProxyMemberRef {
     },
 }
 
+impl ProxyMemberRef {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Group { name } | Self::Node { name, .. } | Self::Unresolved { name, .. } => name.as_str(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, specta::Type)]
 pub enum ProxyMemberUnresolvedReason {
     #[serde(rename = "missing")]
@@ -517,4 +525,142 @@ fn build_standalone(core_node_ids: &BTreeMap<String, String>) -> Vec<String> {
             .map(|(_, record_id)| record_id.clone()),
     );
     standalone
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_capabilities() -> ProxyCapabilities {
+        ProxyCapabilities {
+            udp: false,
+            xudp: false,
+            tfo: false,
+            mptcp: false,
+            smux: false,
+        }
+    }
+
+    fn test_node(name: &str, delay: Option<u16>) -> ProxySnapshot {
+        ProxySnapshot {
+            name: name.into(),
+            proxy_type: "Shadowsocks".into(),
+            all: None,
+            fixed: None,
+            hidden: None,
+            icon: None,
+            now: None,
+            test_url: None,
+            id: None,
+            history: delay
+                .map(|delay| DelayHistory {
+                    time: "2026-01-01T00:00:00Z".into(),
+                    delay,
+                })
+                .into_iter()
+                .collect(),
+            capabilities: test_capabilities(),
+        }
+    }
+
+    fn test_group(name: &str, members: &[&str], now: Option<&str>) -> ProxySnapshot {
+        ProxySnapshot {
+            name: name.into(),
+            proxy_type: "Selector".into(),
+            all: Some(members.iter().copied().map(Into::into).collect()),
+            fixed: None,
+            hidden: None,
+            icon: None,
+            now: now.map(Into::into),
+            test_url: None,
+            id: None,
+            history: Vec::new(),
+            capabilities: test_capabilities(),
+        }
+    }
+
+    #[test]
+    fn resolves_duplicate_provider_nodes_per_group_scope() {
+        let mut proxies = HashMap::new();
+        proxies.insert("Local".into(), test_node("Local", Some(23)));
+        proxies.insert(
+            "Group A".into(),
+            test_group("Group A", &["Local", "Shared", "Missing"], Some("Shared")),
+        );
+        proxies.insert("Group B".into(), test_group("Group B", &["Shared"], Some("Shared")));
+
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "A".into(),
+            ProviderSnapshot {
+                vehicle_type: ProxyProviderVehicleType::Http,
+                proxies: vec![test_node("Shared", Some(81))],
+                updated_at: None,
+                subscription_info: None,
+            },
+        );
+        providers.insert(
+            "B".into(),
+            ProviderSnapshot {
+                vehicle_type: ProxyProviderVehicleType::File,
+                proxies: vec![test_node("Shared", Some(137))],
+                updated_at: None,
+                subscription_info: None,
+            },
+        );
+
+        let mut group_scopes = BTreeMap::new();
+        group_scopes.insert(
+            "Group A".into(),
+            GroupScope {
+                providers: vec!["A".into()],
+                exclude_types: Vec::new(),
+            },
+        );
+        group_scopes.insert(
+            "Group B".into(),
+            GroupScope {
+                providers: vec!["B".into()],
+                exclude_types: Vec::new(),
+            },
+        );
+
+        let view = ProxyViewInput {
+            runtime_group_order: vec!["Group A".into(), "Group B".into()],
+            group_scopes,
+            proxies,
+            providers: Some(providers),
+        }
+        .into_view();
+
+        let delays: Vec<Vec<(&str, Option<u16>)>> = view
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .members
+                    .iter()
+                    .map(|member| {
+                        let delay = match member {
+                            ProxyMemberRef::Node { record_id, .. } => view
+                                .records
+                                .get(record_id)
+                                .and_then(|node| node.history.last())
+                                .map(|entry| entry.delay),
+                            ProxyMemberRef::Group { .. } | ProxyMemberRef::Unresolved { .. } => None,
+                        };
+                        (member.name(), delay)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            delays,
+            [
+                vec![("Local", Some(23)), ("Shared", Some(81)), ("Missing", None)],
+                vec![("Shared", Some(137))],
+            ]
+        );
+    }
 }

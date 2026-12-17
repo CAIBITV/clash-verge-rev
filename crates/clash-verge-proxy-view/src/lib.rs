@@ -663,4 +663,28 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn keeps_configured_order_and_deterministically_orders_unconfigured_groups() {
+        let mut proxies = HashMap::new();
+        for name in ["Zeta", "Alpha", "ConfiguredSecond", "Beta", "ConfiguredFirst", "GLOBAL"] {
+            proxies.insert(name.into(), test_group(name, &[], None));
+        }
+
+        let view = ProxyViewInput {
+            runtime_group_order: vec!["ConfiguredFirst".into(), "ConfiguredSecond".into()],
+            group_scopes: BTreeMap::new(),
+            proxies,
+            providers: None,
+        }
+        .into_view();
+
+        let names: Vec<&str> = view.groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(view.order_source, ProxyViewOrderSource::Runtime);
+        assert_eq!(
+            names,
+            vec!["ConfiguredFirst", "ConfiguredSecond", "Alpha", "Beta", "Zeta"]
+        );
+        assert_eq!(view.global.as_ref().map(|group| group.name.as_str()), Some("GLOBAL"));
+    }
 }

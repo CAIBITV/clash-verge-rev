@@ -13,7 +13,7 @@ use crate::{
 };
 use clash_verge_limiter::{Limiter, SystemClock, SystemLimiter};
 use clash_verge_logging::logging_error;
-use clash_verge_proxy_view::{ProxyMemberRef, ProxyViewV1};
+use clash_verge_proxy_view::{DelayHistory, ProxyGroupView, ProxyMemberRef, ProxyViewV1};
 use clash_verge_task::scheduled_task::{self, CoalescingJob};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tokio::fs;
@@ -487,26 +487,58 @@ fn create_profile_menu_item(
         .collect()
 }
 
-fn tray_member_delay(member: &ProxyMemberRef, view: &ProxyViewV1, group_delays: &HashMap<&str, u16>) -> Option<u16> {
+const TRAY_GROUP_DEPTH_LIMIT: usize = 8;
+
+fn last_delay(history: &[DelayHistory]) -> Option<u16> {
+    history.last().map(|history| history.delay)
+}
+
+/// Prefers the group's own history, as the dashboard does; the core rarely writes one for
+/// selector groups, so the chain of selected members is followed down to a node otherwise.
+fn group_delay(groups: &HashMap<&str, &ProxyGroupView>, view: &ProxyViewV1, name: &str) -> Option<u16> {
+    let mut group = *groups.get(name)?;
+    let mut visited = [""; TRAY_GROUP_DEPTH_LIMIT];
+    for depth in 0..TRAY_GROUP_DEPTH_LIMIT {
+        if visited[..depth].contains(&group.name.as_str()) {
+            return None;
+        }
+        visited[depth] = group.name.as_str();
+        if let Some(delay) = last_delay(&group.history) {
+            return Some(delay);
+        }
+        let now = group.now.as_deref()?;
+        match group.members.iter().find(|member| member.name() == now)? {
+            ProxyMemberRef::Node { record_id, .. } => return last_delay(&view.records.get(record_id)?.history),
+            ProxyMemberRef::Group { name } => group = *groups.get(name.as_str())?,
+            ProxyMemberRef::Unresolved { .. } => return None,
+        }
+    }
+    None
+}
+
+fn tray_member_delay(
+    member: &ProxyMemberRef,
+    view: &ProxyViewV1,
+    groups: &HashMap<&str, &ProxyGroupView>,
+) -> Option<u16> {
     match member {
-        ProxyMemberRef::Group { name } => group_delays.get(name.as_str()).copied(),
-        ProxyMemberRef::Node { record_id, .. } => view
-            .records
-            .get(record_id)
-            .and_then(|node| node.history.last())
-            .map(|history| history.delay),
+        ProxyMemberRef::Group { name } => group_delay(groups, view, name),
+        ProxyMemberRef::Node { record_id, .. } => last_delay(&view.records.get(record_id)?.history),
         ProxyMemberRef::Unresolved { .. } => None,
     }
 }
 
 fn create_proxy_submenus(app_handle: &AppHandle, proxy_mode: &str, view: &ProxyViewV1) -> Vec<Submenu<Wry>> {
-    let groups = view.groups.iter().chain(view.global.iter());
-    let group_delays = groups
-        .clone()
-        .filter_map(|group| Some((group.name.as_str(), group.history.last()?.delay)))
+    let groups = view
+        .groups
+        .iter()
+        .chain(view.global.iter())
+        .map(|group| (group.name.as_str(), group))
         .collect::<HashMap<_, _>>();
 
-    groups
+    view.groups
+        .iter()
+        .chain(view.global.iter())
         .filter(|group| (proxy_mode == "global") == (group.name == "GLOBAL") && !group.hidden.unwrap_or_default())
         .filter_map(|group| {
             let group_name = &group.name;
@@ -517,7 +549,7 @@ fn create_proxy_submenus(app_handle: &AppHandle, proxy_mode: &str, view: &ProxyV
                 .filter_map(|member| {
                     let name = member.name();
                     let item_id = format!("proxy_{group_name}_{name}");
-                    let display_text = match tray_member_delay(member, view, &group_delays) {
+                    let display_text = match tray_member_delay(member, view, &groups) {
                         Some(delay @ 1..=9999) => format!("{name}   | {delay}ms"),
                         _ => format!("{name}   | -ms"),
                     };
@@ -994,12 +1026,15 @@ mod tests {
     use std::future::ready;
 
     #[tokio::test]
-    async fn tray_uses_the_delay_from_the_groups_provider() -> anyhow::Result<()> {
+    async fn tray_member_delays_follow_dashboard_sources() -> anyhow::Result<()> {
         let proxies = serde_json::from_value(serde_json::json!({
             "proxies": {
                 "Local": {"history": [{"delay": 23}]},
                 "Group A": {"all": ["Local", "Shared", "Missing"]},
-                "Group B": {"all": ["Shared"]}
+                "Group B": {"all": ["Shared"], "now": "Shared"},
+                "Tested": {"all": ["Local"], "now": "Local", "history": [{"delay": 5}]},
+                "Outer": {"all": ["Group B", "Tested"], "now": "Group B"},
+                "Nested": {"all": ["Outer"], "now": "Outer"}
             }
         }))?;
         let providers = serde_json::from_value(serde_json::json!({
@@ -1008,11 +1043,17 @@ mod tests {
                 "B": {"vehicleType": "File", "proxies": [{"name": "Shared", "history": [{"delay": 137}]}]}
             }
         }))?;
-        let config =
-            serde_yaml_ng::from_str("proxy-groups:\n- {name: Group A, use: [A]}\n- {name: Group B, use: [B]}\n")?;
+        let config = serde_yaml_ng::from_str(
+            "proxy-groups:\n- {name: Group A, use: [A]}\n- {name: Group B, use: [B]}\n- {name: Tested}\n- {name: Outer}\n- {name: Nested}\n",
+        )?;
 
         let view = feat::proxy_view::load_proxy_view(Some(&config), ready(Ok(proxies)), ready(Ok(providers))).await?;
-        let group_delays = HashMap::new();
+        let groups = view
+            .groups
+            .iter()
+            .chain(view.global.iter())
+            .map(|group| (group.name.as_str(), group))
+            .collect::<HashMap<_, _>>();
         let delays: Vec<_> = view
             .groups
             .iter()
@@ -1020,7 +1061,7 @@ mod tests {
                 group
                     .members
                     .iter()
-                    .map(|member| (member.name(), tray_member_delay(member, &view, &group_delays)))
+                    .map(|member| (member.name(), tray_member_delay(member, &view, &groups)))
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -1030,8 +1071,50 @@ mod tests {
             [
                 vec![("Local", Some(23)), ("Shared", Some(81)), ("Missing", None)],
                 vec![("Shared", Some(137))],
+                vec![("Local", Some(23))],
+                vec![("Group B", Some(137)), ("Tested", Some(5))],
+                vec![("Outer", Some(137))],
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tray_group_delay_stops_on_cycles_and_preserves_unconfigured_group_order() -> anyhow::Result<()> {
+        let proxies = serde_json::from_value(serde_json::json!({
+            "proxies": {
+                "Loop A": {"all": ["Loop B"], "now": "Loop B"},
+                "Loop B": {"all": ["Loop A"], "now": "Loop A"},
+                "Self": {"all": ["Self"], "now": "Self"},
+                "Entry": {"all": ["Loop A", "Self"], "now": "Loop A"},
+                "Extra Z": {"all": ["Self"], "now": "Self"},
+                "Extra A": {"all": ["Self"], "now": "Self"}
+            }
+        }))?;
+        let config = serde_yaml_ng::from_str(
+            "proxy-groups:\n- {name: Entry}\n- {name: Loop A}\n- {name: Loop B}\n- {name: Self}\n",
+        )?;
+
+        let view = feat::proxy_view::load_proxy_view(
+            Some(&config),
+            ready(Ok(proxies)),
+            ready(Err(tauri_plugin_mihomo::Error::FailedResponse("none".into()))),
+        )
+        .await?;
+        let names: Vec<_> = view.groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(names, ["Entry", "Loop A", "Loop B", "Self", "Extra A", "Extra Z"]);
+
+        let groups = view
+            .groups
+            .iter()
+            .map(|group| (group.name.as_str(), group))
+            .collect::<HashMap<_, _>>();
+        let entry_delays: Vec<_> = view.groups[0]
+            .members
+            .iter()
+            .map(|member| (member.name(), tray_member_delay(member, &view, &groups)))
+            .collect();
+        assert_eq!(entry_delays, vec![("Loop A", None), ("Self", None)]);
         Ok(())
     }
 }

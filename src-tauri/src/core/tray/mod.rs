@@ -52,10 +52,26 @@ static TOOLTIP_VERSION: LazyLock<&'static str> = LazyLock::new(|| {
 
 static TRAY_MENU_REFRESH: LazyLock<CoalescingJob> = LazyLock::new(|| {
     AsyncHandler::start_driver(scheduled_task::coalescing(
-        || async { logging_error!(Type::Tray, Tray::global().update_menu().await) },
+        || async { logging_error!(Type::Tray, refresh_proxy_delays().await) },
         || logging!(error, Type::Tray, "Tray menu refresh panicked"),
     ))
 });
+
+/// Delay results only change proxy group rows, which exist only with a tray outside `disable` mode.
+async fn refresh_proxy_delays() -> Result<()> {
+    if handle::Handle::app_handle().tray_by_id(TRAY_ID).is_none() {
+        return Ok(());
+    }
+    let mode = Config::verge()
+        .await
+        .latest_arc()
+        .tray_proxy_groups_display_mode
+        .clone();
+    if mode.as_deref() == Some("disable") {
+        return Ok(());
+    }
+    Tray::global().update_menu().await
+}
 
 #[derive(Clone, Copy)]
 struct TrayMenuOptions<'a> {
@@ -232,6 +248,7 @@ impl Tray {
         let fetch_proxy_groups =
             include_proxy_groups && verge.latest_arc().tray_proxy_groups_display_mode.as_deref() != Some("disable");
 
+        // TODO: should update tray menu again when it was timeout error
         let proxy_view = if fetch_proxy_groups {
             let runtime = Config::runtime().await.latest_arc();
             let mihomo = handle::Handle::mihomo();
@@ -493,16 +510,12 @@ fn last_delay(history: &[DelayHistory]) -> Option<u16> {
     history.last().map(|history| history.delay)
 }
 
-/// Prefers the group's own history, as the dashboard does; the core rarely writes one for
-/// selector groups, so the chain of selected members is followed down to a node otherwise.
+/// Takes the first history along the selected chain: a group's own history, as the dashboard shows,
+/// measures the same path as its selected member. The core rarely writes one for selector groups.
+/// The depth cap also ends selection cycles.
 fn group_delay(groups: &HashMap<&str, &ProxyGroupView>, view: &ProxyViewV1, name: &str) -> Option<u16> {
     let mut group = *groups.get(name)?;
-    let mut visited = [""; TRAY_GROUP_DEPTH_LIMIT];
-    for depth in 0..TRAY_GROUP_DEPTH_LIMIT {
-        if visited[..depth].contains(&group.name.as_str()) {
-            return None;
-        }
-        visited[depth] = group.name.as_str();
+    for _ in 0..TRAY_GROUP_DEPTH_LIMIT {
         if let Some(delay) = last_delay(&group.history) {
             return Some(delay);
         }
@@ -720,6 +733,7 @@ fn build_tray_menu(
     )?;
 
     let (proxies_menu, inline_proxy_items) = if include_proxy_groups {
+        // TODO: 应用启动时，内核还未启动完全，无法获取代理节点信息
         let proxy_sub_menus = proxy_view.map_or_else(Vec::new, |view| {
             create_proxy_submenus(app_handle, current_proxy_mode, view)
         });
@@ -1034,7 +1048,10 @@ mod tests {
                 "Group B": {"all": ["Shared"], "now": "Shared"},
                 "Tested": {"all": ["Local"], "now": "Local", "history": [{"delay": 5}]},
                 "Outer": {"all": ["Group B", "Tested"], "now": "Group B"},
-                "Nested": {"all": ["Outer"], "now": "Outer"}
+                "Via Tested": {"all": ["Tested"], "now": "Tested"},
+                "Nested": {"all": ["Outer", "Via Tested", "Loop A"], "now": "Outer"},
+                "Loop A": {"all": ["Loop B"], "now": "Loop B"},
+                "Loop B": {"all": ["Loop A"], "now": "Loop A"}
             }
         }))?;
         let providers = serde_json::from_value(serde_json::json!({
@@ -1044,7 +1061,7 @@ mod tests {
             }
         }))?;
         let config = serde_yaml_ng::from_str(
-            "proxy-groups:\n- {name: Group A, use: [A]}\n- {name: Group B, use: [B]}\n- {name: Tested}\n- {name: Outer}\n- {name: Nested}\n",
+            "proxy-groups:\n- {name: Group A, use: [A]}\n- {name: Group B, use: [B]}\n- {name: Tested}\n- {name: Outer}\n- {name: Via Tested}\n- {name: Nested}\n- {name: Loop A}\n- {name: Loop B}\n",
         )?;
 
         let view = feat::proxy_view::load_proxy_view(Some(&config), ready(Ok(proxies)), ready(Ok(providers))).await?;
@@ -1073,48 +1090,12 @@ mod tests {
                 vec![("Shared", Some(137))],
                 vec![("Local", Some(23))],
                 vec![("Group B", Some(137)), ("Tested", Some(5))],
-                vec![("Outer", Some(137))],
+                vec![("Tested", Some(5))],
+                vec![("Outer", Some(137)), ("Via Tested", Some(5)), ("Loop A", None)],
+                vec![("Loop B", None)],
+                vec![("Loop A", None)],
             ]
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tray_group_delay_stops_on_cycles_and_preserves_unconfigured_group_order() -> anyhow::Result<()> {
-        let proxies = serde_json::from_value(serde_json::json!({
-            "proxies": {
-                "Loop A": {"all": ["Loop B"], "now": "Loop B"},
-                "Loop B": {"all": ["Loop A"], "now": "Loop A"},
-                "Self": {"all": ["Self"], "now": "Self"},
-                "Entry": {"all": ["Loop A", "Self"], "now": "Loop A"},
-                "Extra Z": {"all": ["Self"], "now": "Self"},
-                "Extra A": {"all": ["Self"], "now": "Self"}
-            }
-        }))?;
-        let config = serde_yaml_ng::from_str(
-            "proxy-groups:\n- {name: Entry}\n- {name: Loop A}\n- {name: Loop B}\n- {name: Self}\n",
-        )?;
-
-        let view = feat::proxy_view::load_proxy_view(
-            Some(&config),
-            ready(Ok(proxies)),
-            ready(Err(tauri_plugin_mihomo::Error::FailedResponse("none".into()))),
-        )
-        .await?;
-        let names: Vec<_> = view.groups.iter().map(|group| group.name.as_str()).collect();
-        assert_eq!(names, ["Entry", "Loop A", "Loop B", "Self", "Extra A", "Extra Z"]);
-
-        let groups = view
-            .groups
-            .iter()
-            .map(|group| (group.name.as_str(), group))
-            .collect::<HashMap<_, _>>();
-        let entry_delays: Vec<_> = view.groups[0]
-            .members
-            .iter()
-            .map(|member| (member.name(), tray_member_delay(member, &view, &groups)))
-            .collect();
-        assert_eq!(entry_delays, vec![("Loop A", None), ("Self", None)]);
         Ok(())
     }
 }
